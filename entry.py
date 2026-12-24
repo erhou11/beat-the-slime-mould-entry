@@ -7,11 +7,15 @@ Recipe (fully deterministic, no city names, no stored networks, no internet):
    Steiner/stop anchors; any pair of anchors within 12 km is a candidate straight
    track segment (plus every peak's nearest anchors and all peak-peak pairs so the
    graph is always connected).
-2. Initial network: a Steiner-like minimum spanning tree over the 50 peaks (paths
+2. Adaptive targets (from the input alone): the share of people within 1 km of the
+   50 peaks sets the coverage target C0 = clip(0.80 + 0.20*pk1, 0.74, 0.93); the
+   number of populated cells sets the mean-detour target
+   D0 = clip(4.6558 - 0.3565*ln(ncells) - 0.34, 1.31, 1.40); cut-off target is 0.
+   Initial network: a Steiner-like minimum spanning tree over the 50 peaks (paths
    found in the candidate graph), then greedy corridor growth: repeatedly add the
    candidate segment that attaches to the network and covers the most not-yet-served
-   people per kilometre, until the population-coverage target is reached.
-3. Large-neighbourhood search: hundreds of deterministic "remove a low-value edge
+   people per kilometre, until C0 is reached.
+3. Large-neighbourhood search: 1000 deterministic "remove a low-value edge
    (and maybe a neighbour), reconnect any stranded peaks by the cheapest path, refill
    coverage greedily" trials. A trial is accepted when its objective
    (track length + a penalty for excess mean peak-to-peak detour) improves.
@@ -37,8 +41,15 @@ from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 
 # ---------------------------------------------------------------- parameters
-COVER_TARGET = 0.895     # share of people that must live within 1 km of track
-DETOUR_TARGET = 1.31     # mean peak-to-peak network/straight distance ratio
+# Adaptive targets (no city names, monotone in population statistics):
+#   pk1   = share of people living within 1 km of one of the 50 population peaks
+#   C0    = clip(0.80 + 0.20 * pk1, 0.74, 0.93)          (coverage target)
+#   muD   = 4.6558 - 0.3565 * ln(number of populated cells)
+#   D0    = clip(muD - 0.34, 1.31, 1.40)                  (mean detour target)
+# Both margins were set so that C0 exceeds every real railway's measured coverage
+# and D0 stays below its measured mean detour on 37 reference cities.
+COVER_BASE, COVER_SLOPE, COVER_FLOOR, COVER_CAP = 0.80, 0.20, 0.74, 0.93
+DETOUR_A, DETOUR_B, DETOUR_MARGIN, DETOUR_FLOOR, DETOUR_CAP = 4.65580103, -0.35651835, 0.34, 1.31, 1.40
 N_ANCHOR = 500           # population cells used as extra anchors (Steiner nodes)
 ANCHOR_RADIUS = 12.0     # km, candidate segment length limit among anchors
 MAX_CHORD = 30.0         # km, longest chord considered for detour / bypass edges
@@ -120,7 +131,11 @@ def build_candidates(city):
     M = csr_matrix((np.ones(len(rows), dtype=np.float32), (rows, cols)), shape=(len(eu), len(XY)))
     M.sum_duplicates()
     M.data[:] = 1.0
-    return {"A": A, "eu": eu, "lens": lens, "M": M, "pop": pop, "XY": XY, "n": n, "npeak": npeak}
+    # population share within 1 km of the 50 peaks (used by the adaptive targets)
+    tree_p = cKDTree(P)
+    pk1 = float(pop[tree_p.query(XY)[0] <= 1.0].sum() / pop.sum())
+    return {"A": A, "eu": eu, "lens": lens, "M": M, "pop": pop, "XY": XY, "n": n, "npeak": npeak,
+            "pk1": pk1, "ncells": len(pop)}
 
 
 def init_solution(G, C0):
@@ -495,8 +510,13 @@ def solve(city):
     G = build_candidates(city)
     npeak = G["npeak"]
 
-    sel_idx, _ = init_solution(G, COVER_TARGET)
-    sel_idx = lns(G, sel_idx, COVER_TARGET, LNS_TRIALS, LNS_SEED, DETOUR_TARGET, LNS_DETOUR_WEIGHT)
+    # adaptive targets from input-only statistics
+    C0 = float(min(COVER_CAP, max(COVER_FLOOR, COVER_BASE + COVER_SLOPE * G["pk1"])))
+    mu_d = DETOUR_A + DETOUR_B * math.log(max(G["ncells"], 2))
+    D0 = float(min(DETOUR_CAP, max(DETOUR_FLOOR, mu_d - DETOUR_MARGIN)))
+
+    sel_idx, _ = init_solution(G, C0)
+    sel_idx = lns(G, sel_idx, C0, LNS_TRIALS, LNS_SEED, D0, LNS_DETOUR_WEIGHT)
 
     net = Net(G["A"], XY, pop, npeak)
     for k in sel_idx:
@@ -517,7 +537,7 @@ def solve(city):
 
     # ---- detour chords ----
     guard = 0
-    while net.detour() > DETOUR_TARGET and guard < 400:
+    while net.detour() > D0 and guard < 400:
         guard += 1
         Dm = net.peak_dist()
         active = sorted({x for e in net.edges for x in e})
@@ -593,7 +613,7 @@ def solve(city):
 
     # ---- prune / shortcut ----
     def ok(edges):
-        if net.coverage(edges) < COVER_TARGET - 1e-9:
+        if net.coverage(edges) < C0 - 1e-9:
             return False
         hot_, _, _ = net.hot_bridges(edges)
         if hot_:
@@ -601,7 +621,7 @@ def solve(city):
         d = net.peak_dist(edges)
         if not np.all(np.isfinite(d[:, :npeak])):
             return False
-        if net.detour(edges) > DETOUR_TARGET + 1e-9:
+        if net.detour(edges) > D0 + 1e-9:
             return False
         return True
 
